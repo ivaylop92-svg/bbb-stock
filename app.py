@@ -88,7 +88,7 @@ def load(ticker: str) -> dict:
     return d
 
 
-def build(ticker: str, p: V.Params, use: dict, growth_override):
+def build(ticker: str, p_manual: V.Params, auto: bool, use: dict, growth_override):
     d = load(ticker)
     i = d["info"]
     if not i or not (i.get("currentPrice") or i.get("regularMarketPrice")):
@@ -127,6 +127,14 @@ def build(ticker: str, p: V.Params, use: dict, growth_override):
     beta = _num(i.get("beta"))
     roe = _num(i.get("returnOnEquity"))
 
+    # параметри: автоматично (по сектор, ръст и бета) или ръчно от страничната лента
+    if auto:
+        gs = [x for x in (g_cur, g_next) if x is not None]
+        g_auto = growth_override if growth_override is not None else (sum(gs) / len(gs) if gs else None)
+        p = V.auto_params(i.get("sector"), g_auto, beta)
+    else:
+        p = p_manual
+
     vals = {}
     if financial:
         bvps = _num(i.get("bookValue"))
@@ -134,7 +142,8 @@ def build(ticker: str, p: V.Params, use: dict, growth_override):
         vals["DDM (вместо DCF)"] = V.ddm_value(_num(i.get("dividendRate")), p.ke, p.div_growth)
     else:
         vals["EV/EBITDA"] = V.ev_ebitda_value(ebitda, net_debt, shares, p.ev_ebitda_mult)
-        vals["DCF"] = V.dcf_value(fcf, net_debt, shares, p.fcf_growth, p.wacc, p.terminal_growth)
+        vals["DCF"] = V.dcf_value(fcf, net_debt, shares, p.fcf_growth, p.wacc,
+                                  p.terminal_growth, fade=auto)
     vals["Шилър"] = V.shiller_value(hist, p.shiller_mult)
     vals["PEG"] = V.peg_value(fwd_eps, g_for_peg, p.peg_target)
     vals["Forward P/E"] = V.forward_pe_value(fwd_eps, p.fwd_pe_target)
@@ -192,6 +201,7 @@ def build(ticker: str, p: V.Params, use: dict, growth_override):
         "ttm_eps": ttm_eps, "fwd_eps": fwd_eps, "nd_ebitda": nd_ebitda,
         "coverage": coverage, "beta": beta, "to_usd": to_usd, "vals": vals,
         "fx_note": f"1 {price_ccy} = {to_usd:.4f} USD",
+        "params": p, "sector": i.get("sector"),
     }
     return row_, extra
 
@@ -199,6 +209,12 @@ def build(ticker: str, p: V.Params, use: dict, growth_override):
 # ---------------------------------------------------------------- интерфейс
 with st.sidebar:
     st.header("Допускания")
+    auto = st.checkbox(
+        "Автоматични параметри (препоръчително)", True,
+        help="Мултипликатори, WACC и начален ръст се изчисляват от сектора, очаквания ръст на "
+             "EPS и бетата на всяка компания. Изключи го, за да задаваш всичко ръчно.",
+    )
+    st.caption("Ръчните полета по-долу се ползват само при изключен автоматичен режим.")
     p = V.Params(
         ev_ebitda_mult=st.number_input("Справедлив EV/EBITDA", 1.0, 40.0, 10.0, 0.5),
         shiller_mult=st.number_input("Шилър: мултипликатор върху среден EPS", 5.0, 40.0, 18.0, 0.5),
@@ -235,7 +251,7 @@ if go and tickers_txt.strip():
     for tk in tickers:
         with st.spinner(f"{tk}..."):
             try:
-                res = build(tk, p, use, (g_ovr / 100.0) if g_ovr else None)
+                res = build(tk, p, auto, use, (g_ovr / 100.0) if g_ovr else None)
             except Exception as e:  # мрежа, липсващи данни
                 st.error(f"{tk}: грешка при зареждане ({e})")
                 continue
@@ -264,6 +280,14 @@ if go and tickers_txt.strip():
             columns=["Метод", "Стойност (USD)"],
         )
         st.dataframe(tbl, hide_index=True, use_container_width=True)
+        pp = ex["params"]
+        with st.expander("Използвани параметри" + (" (автоматични)" if auto else " (ръчни)")):
+            st.write(
+                f"Сектор: {ex['sector']} · EV/EBITDA {pp.ev_ebitda_mult:.1f}x · "
+                f"Forward P/E {pp.fwd_pe_target:.1f}x · Шилър {pp.shiller_mult:.1f}x · "
+                f"PEG {pp.peg_target:.1f} · DCF начален ръст {pp.fcf_growth:.1%}, "
+                f"WACC {pp.wacc:.1%}, краен ръст {pp.terminal_growth:.1%}"
+            )
 
     if rows:
         df = pd.DataFrame(rows, columns=V.COLUMNS)

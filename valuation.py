@@ -24,6 +24,40 @@ class Params:
     pb_per_roe: float = 1.0           # справедлив P/B = ROE/ke * тази стойност
 
 
+# Базов EV/EBITDA по сектор (Yahoo sector). Груби ориентири, не са факт.
+SECTOR_EV = {
+    "Technology": 18, "Healthcare": 12, "Consumer Defensive": 12, "Consumer Cyclical": 11,
+    "Energy": 6, "Basic Materials": 7, "Industrials": 12, "Utilities": 10,
+    "Real Estate": 15, "Communication Services": 11, "Financial Services": 10,
+}
+
+
+def _clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def auto_params(sector: Optional[str], growth: Optional[float], beta: Optional[float]) -> Params:
+    """Параметри, изведени от сектора, очаквания ръст на EPS и бетата.
+
+    growth е част (0.20 = 20%). Висок ръст => по-високи мултипликатори и по-висок
+    начален ръст на DCF, който линейно пада към дългосрочния.
+    """
+    g = _clamp(growth if growth is not None else 0.05, 0.0, 0.5)
+    b = beta if beta is not None else 1.0
+    wacc = _clamp(0.043 + b * 0.05, 0.07, 0.12)
+    return Params(
+        ev_ebitda_mult=SECTOR_EV.get(sector or "", 11) * (1 + g),
+        shiller_mult=_clamp(14 + 40 * g, 14, 30),
+        peg_target=1.0,
+        fwd_pe_target=_clamp(11 + 60 * g, 9, 35),
+        fcf_growth=_clamp(g, 0.03, 0.25),
+        wacc=wacc,
+        terminal_growth=0.025,
+        ke=wacc,
+        div_growth=0.03,
+    )
+
+
 def safe_div(a: Optional[float], b: Optional[float]) -> Optional[float]:
     if a is None or b in (None, 0):
         return None
@@ -59,12 +93,14 @@ def forward_pe_value(fwd_eps, target_pe) -> Optional[float]:
     return fwd_eps * target_pe
 
 
-def dcf_value(fcf, net_debt, shares, growth, wacc, terminal_g, years=10) -> Optional[float]:
+def dcf_value(fcf, net_debt, shares, growth, wacc, terminal_g, years=10, fade=False) -> Optional[float]:
+    """fade=True: растежът пада линейно от `growth` до `terminal_g` през годините."""
     if not fcf or fcf <= 0 or not shares or wacc <= terminal_g:
         return None
     pv, f = 0.0, fcf
     for t in range(1, years + 1):
-        f *= 1 + growth
+        g_t = growth + (terminal_g - growth) * (t - 1) / (years - 1) if fade else growth
+        f *= 1 + g_t
         pv += f / (1 + wacc) ** t
     tv = f * (1 + terminal_g) / (wacc - terminal_g)
     pv += tv / (1 + wacc) ** years
